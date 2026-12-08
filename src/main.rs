@@ -407,15 +407,36 @@ mod on_steam {
     use mge_save::SaveClock;
     use mge_steam::Steam;
 
-    use super::{Money, Owned, Prestige};
+    use super::{Ascension, Bought, Money, Owned, Prestige, Upgrades, automated};
 
-    /// The test app of Valve, until the game has its own id.
-    pub const APP_ID: u32 = 480;
+    /// The id of the game on Steam, from `MAX_STEAM_APP_ID` when it is
+    /// built. Without one it is the test app of Valve.
+    pub const APP_ID: u32 = match option_env!("MAX_STEAM_APP_ID") {
+        Some(id) => number(id),
+        None => 480,
+    };
+
+    const fn number(text: &str) -> u32 {
+        let digits = text.as_bytes();
+        assert!(!digits.is_empty(), "MAX_STEAM_APP_ID is empty");
+        let mut value = 0;
+        let mut at = 0;
+        while at < digits.len() {
+            assert!(digits[at].is_ascii_digit(), "MAX_STEAM_APP_ID is not a number");
+            value = value * 10 + (digits[at] - b'0') as u32;
+            at += 1;
+        }
+        value
+    }
+
     // the API names on the Steamworks site
     const FIRST_GENERATOR: &str = "first_generator";
     const HUNDRED_GENERATORS: &str = "hundred_generators";
     const FIRST_MILLION: &str = "first_million";
     const FIRST_PRESTIGE: &str = "first_prestige";
+    const FIRST_UPGRADE: &str = "first_upgrade";
+    const FIRST_AUTOBUYER: &str = "first_autobuyer";
+    const FIRST_STAR: &str = "first_star";
 
     pub fn plugin(app: &mut App) {
         app.add_systems(Startup, trust_steam)
@@ -442,7 +463,19 @@ mod on_steam {
         owned: Res<Owned>,
         money: Res<Money>,
         prestige: Res<Prestige>,
+        bought: Res<Bought>,
+        upgrades: Res<Upgrades>,
+        ascension: Res<Ascension>,
     ) {
+        if bought.is_changed() && !bought.0.is_empty() {
+            steam.unlock(FIRST_UPGRADE);
+            if !automated(&upgrades.0, &bought).is_empty() {
+                steam.unlock(FIRST_AUTOBUYER);
+            }
+        }
+        if ascension.is_changed() && ascension.stars > 0 {
+            steam.unlock(FIRST_STAR);
+        }
         if owned.is_changed() {
             let all: u64 = owned.0.values().sum();
             if all >= 1 {
