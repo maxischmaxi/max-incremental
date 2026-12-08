@@ -14,7 +14,6 @@
 // a build opens no console on windows
 #![cfg_attr(not(feature = "dev"), windows_subsystem = "windows")]
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use avian3d::prelude::*;
@@ -24,9 +23,12 @@ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use mge_runtime::prelude::*;
 use mge_runtime::num::duration;
 use mge_save::{
-    BeforeReset, OfflineProgress, OfflineSettings, SaveAppExt, SavePlugin, SaveSection, Saves,
+    BeforeReset, OfflineProgress, OfflineSettings, SaveAppExt, SaveExported, SavePlugin, Saves,
 };
-use serde::{Deserialize, Serialize};
+
+mod economy;
+
+use economy::*;
 
 /// The name the game saves under.
 const GAME: &str = "max-incremental";
@@ -39,17 +41,14 @@ const WELCOME: &str = "ui/welcome_back.ui.ron";
 const SLOT: &str = "main";
 /// The save sections a prestige takes away.
 const RUN_STATE: &str = "run";
+/// The save sections an ascension takes away on top.
+const PRESTIGE_STATE: &str = "prestige";
 /// Sound cues of the world. A world without them is silent.
 const MUSIC: &str = "music";
 const PURCHASE: &str = "purchase";
 // effects of the world, one without them shows nothing
 const CLICK_BURST: &str = "click_burst";
 const COIN_POP: &str = "coin_pop";
-/// Money the first prestige point costs.
-const PRESTIGE_AT: f64 = 1e6;
-/// Production each prestige point adds, as a share.
-const PRESTIGE_BONUS: f64 = 0.1;
-
 // the player a map without a character gets
 const WALK: f32 = 5.0;
 const RUN: f32 = 10.0;
@@ -141,25 +140,13 @@ struct OwnCamera;
 #[derive(Component, Reflect, Default)]
 #[reflect(Component, Default)]
 struct Generator {
-    /// Units per second.
+    /// What a click pays, before the upgrades.
     rate: f64,
+    /// The row of the table `generators` it stands for: it shows up once one
+    /// of them is owned, and pays what one of them makes.
+    row: String,
     /// The entity that receives the money.
     target: Option<Entity>,
-}
-
-/// A row of the table `generators`, balanced in the data workspace of the editor.
-#[derive(Reflect, Default, Clone)]
-#[reflect(Default)]
-struct GeneratorRow {
-    /// Filled with the id of the row.
-    id: String,
-    name: String,
-    /// What the next one costs, by how many are owned.
-    base_cost: Growth,
-    /// Units per second of one.
-    production: Big,
-    /// Money that has to be owned before it shows up.
-    unlock_at: Big,
 }
 
 /// Where the volumes are kept.
@@ -169,24 +156,6 @@ struct VolumeFile(std::path::PathBuf);
 /// Where the language the player picked is kept.
 #[derive(Resource)]
 struct LanguageFile(std::path::PathBuf);
-
-/// The generators the game knows, as the table lists them.
-#[derive(Resource, Default)]
-struct Generators(Vec<GeneratorRow>);
-
-/// How many of each generator were bought, by the id of its row.
-#[derive(Resource, Default, Serialize, Deserialize)]
-struct Owned(HashMap<String, u64>);
-
-impl SaveSection for Owned {
-    const KEY: &'static str = "owned";
-}
-
-impl Owned {
-    fn of(&self, id: &str) -> u64 {
-        self.0.get(id).copied().unwrap_or(0)
-    }
-}
 
 /// The project the game is developed with, for a start without a build.
 fn project_folder() -> PathBuf {
@@ -260,18 +229,29 @@ fn main() {
     .insert_resource(BindingsFile(bindings))
     .register_game_component::<Generator>()
     .register_table_row::<GeneratorRow>()
+    .register_table_row::<UpgradeRow>()
     .init_resource::<Generators>()
+    .init_resource::<Upgrades>()
+    .init_resource::<SaveText>()
+    .init_resource::<Page>()
     .save_resource_in::<Owned>(RUN_STATE)
-    .save_resource::<Prestige>()
+    .save_resource_in::<Bought>(RUN_STATE)
+    .save_resource_in::<Prestige>(PRESTIGE_STATE)
+    .save_resource::<Ascension>()
     .add_systems(Startup, setup.run_if(not(resource_exists::<LaunchFailed>)))
     .add_systems(Startup, pick_language)
     .add_systems(Update, (grab_cursor, look, walk))
-    .add_systems(Update, read_generators.run_if(on_message::<TableChanged>))
+    .add_systems(Update, read_tables.run_if(on_message::<TableChanged>))
     .add_systems(Update, load_save)
-    .add_systems(Update, work)
+    .add_systems(Update, (work, build, settle, reveal, turn_page))
     .add_systems(
         Update,
-        (buy, volume, language, prestige, grant, welcome, produce, show_hud).chain(),
+        (
+            (buy, volume, language, prestige, save_text, grant),
+            restat_all,
+            (welcome, produce, show_hud),
+        )
+            .chain(),
     )
     .add_observer(place_player)
     .add_observer(enter_zone)
@@ -282,6 +262,8 @@ fn main() {
     .add_observer(unring)
     .save_resource_in::<Money>(RUN_STATE);
     actions(&mut app);
+    #[cfg(feature = "dev")]
+    tryout::plugin(&mut app);
     #[cfg(feature = "steam")]
     on_steam::plugin(&mut app);
     #[cfg(feature = "bench")]
@@ -332,6 +314,88 @@ mod on_bench {
         let angle = time.elapsed_secs() / ROUND * std::f32::consts::TAU;
         for mut intent in &mut players {
             intent.direction = Vec3::new(angle.cos(), 0.0, angle.sin());
+        }
+    }
+}
+
+/// Plays a script in place of a player, to look at a state of the game
+/// without clicking the way there. `MAX_TRYOUT` holds the steps, split by
+/// spaces, one is done every quarter of a second from the third second on:
+///
+/// `MAX_TRYOUT="money=1e7 buy=cursor buy_upgrade=cursor_auto tab=1 wait=2 shot=/tmp/hud.png quit"`
+///
+/// `money=` sets the money, `tab=` opens a page of the hud, `wait=` takes
+/// seconds, `shot=` writes a picture of the window, `quit` ends the game and
+/// every other `name=argument` is sent as an action of the interface.
+#[cfg(feature = "dev")]
+mod tryout {
+    use std::collections::VecDeque;
+
+    use bevy::prelude::*;
+    use bevy::render::view::window::screenshot::{Screenshot, save_to_disk};
+    use mge_runtime::prelude::*;
+
+    use super::{Money, Page};
+
+    /// Seconds before the first step: the save is loaded by then.
+    const START: f32 = 3.0;
+    const PACE: f32 = 0.25;
+
+    #[derive(Resource)]
+    struct Script {
+        steps: VecDeque<String>,
+        wait: f32,
+    }
+
+    pub fn plugin(app: &mut App) {
+        let Ok(script) = std::env::var("MAX_TRYOUT") else {
+            return;
+        };
+        app.insert_resource(Script {
+            steps: script.split_whitespace().map(str::to_owned).collect(),
+            wait: START,
+        })
+        .add_systems(Update, play);
+    }
+
+    fn play(
+        time: Res<Time>,
+        mut script: ResMut<Script>,
+        mut money: ResMut<Money>,
+        mut page: ResMut<Page>,
+        mut actions: MessageWriter<UiAction>,
+        mut exit: MessageWriter<AppExit>,
+        mut commands: Commands,
+    ) {
+        script.wait -= time.delta_secs();
+        if script.wait > 0.0 {
+            return;
+        }
+        let Some(step) = script.steps.pop_front() else {
+            return;
+        };
+        script.wait = PACE;
+        let (name, argument) = step.split_once('=').unwrap_or((&step, ""));
+        info!("tryout: {step}");
+        match name {
+            "money" => money.0 = argument.parse().map(Big::from_f64).unwrap_or(money.0),
+            "tab" => page.0 = argument.parse().unwrap_or(0),
+            "wait" => script.wait = argument.parse().unwrap_or(1.0),
+            "shot" => {
+                let path = argument.to_owned();
+                commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+            }
+            "quit" => {
+                exit.write(AppExit::Success);
+            }
+            _ => {
+                actions.write(UiAction {
+                    name: name.to_owned(),
+                    argument: argument.to_owned(),
+                    value: 0.0,
+                    item: argument.to_owned(),
+                });
+            }
         }
     }
 }
@@ -430,10 +494,9 @@ fn setup(
     ));
 }
 
-/// Follows the table, also while the editor saves it.
-fn read_generators(tables: Tables, mut generators: ResMut<Generators>) {
-    let rows = tables.rows::<GeneratorRow>("generators");
-    generators.0 = rows.into_iter().map(|(_, row)| row).collect();
+/// Follows the tables, also while the editor saves them.
+fn read_tables(tables: Tables, mut generators: ResMut<Generators>, mut upgrades: ResMut<Upgrades>) {
+    read_rows(&tables, &mut generators, &mut upgrades);
     for row in &generators.0 {
         info!(
             "generator {} ({}): makes {}/s, first costs {}, from {}",
@@ -444,6 +507,15 @@ fn read_generators(tables: Tables, mut generators: ResMut<Generators>) {
             row.unlock_at.short()
         );
     }
+    info!("{} upgrades", upgrades.0.len());
+}
+
+fn read_rows(tables: &Tables, generators: &mut Generators, upgrades: &mut Upgrades) {
+    let rows = tables.rows::<GeneratorRow>("generators");
+    generators.0 = rows.into_iter().map(|(_, row)| row).collect();
+    // a world without upgrades has none
+    let rows = tables.rows::<UpgradeRow>("upgrades");
+    upgrades.0 = rows.into_iter().map(|(_, row)| row).collect();
 }
 
 /// Loads the save once the world and its tables are there: the time away is
@@ -454,6 +526,7 @@ fn load_save(
     worlds: Res<Assets<MgeWorld>>,
     tables: Tables,
     mut generators: ResMut<Generators>,
+    mut upgrades: ResMut<Upgrades>,
     mut saves: Saves,
     mut frames: Local<u8>,
 ) {
@@ -469,84 +542,100 @@ fn load_save(
         *frames = 1;
         return;
     }
-    let rows = tables.rows::<GeneratorRow>("generators");
-    generators.0 = rows.into_iter().map(|(_, row)| row).collect();
+    read_rows(&tables, &mut generators, &mut upgrades);
     saves.load(SLOT);
 }
 
-/// What all bought generators make per second.
-fn rate(generators: &Generators, owned: &Owned, prestige: &Prestige) -> Big {
-    let each = generators.0.iter();
-    let base = each.fold(Big::ZERO, |sum, row| sum + row.production * owned.of(&row.id) as f64);
-    base * prestige.factor()
-}
-
-/// Advances the economy by `dt` seconds, a frame or the hours the player was
-/// away. It never reads the time itself.
-fn tick(
-    money: &mut Money,
-    generators: &Generators,
-    owned: &Owned,
-    prestige: &Prestige,
-    dt: f64,
-) {
-    money.0 += rate(generators, owned, prestige) * dt;
-}
-
-/// The prestige points this much money is worth.
-fn points_for(money: Big) -> u64 {
-    let share = money.ratio(Big::from(PRESTIGE_AT));
-    if share >= 1.0 { share.sqrt() as u64 } else { 0 }
-}
-
-/// The prestige button of the hud, and the button that closes the welcome.
+/// The buttons that reset: prestige and ascension, and the one that closes
+/// the welcome.
 fn prestige(
     mut actions: MessageReader<UiAction>,
     money: Res<Money>,
+    prestige: Res<Prestige>,
     mut saves: Saves,
     mut ui: Ui,
 ) {
     for action in actions.read() {
         match action.name.as_str() {
             "prestige" if points_for(money.0) > 0 => saves.reset(RUN_STATE),
+            "ascend" if stars_for(prestige.points) > 0 => {
+                saves.reset(RUN_STATE);
+                saves.reset(PRESTIGE_STATE);
+            }
             "welcome_done" => ui.hide(WELCOME),
             _ => {}
         }
     }
 }
 
-/// Pays the prestige points while the money is still there.
+/// Pays what a reset is worth while the old state is still there.
 fn grant(
     mut resets: MessageReader<BeforeReset>,
     money: Res<Money>,
     mut prestige: ResMut<Prestige>,
+    mut ascension: ResMut<Ascension>,
 ) {
-    for _ in resets.read().filter(|reset| reset.group == RUN_STATE) {
+    let resets: Vec<_> = resets.read().map(|reset| reset.group.clone()).collect();
+    // an ascension pays for the points, not for the money of the run
+    if resets.iter().any(|group| group == PRESTIGE_STATE) {
+        let stars = stars_for(prestige.points);
+        ascension.stars += stars;
+        info!("ascension: {stars} stars, now {}", ascension.stars);
+    } else if resets.iter().any(|group| group == RUN_STATE) {
         let points = points_for(money.0);
         prestige.points += points;
         info!("prestige: {points} points, now {}", prestige.points);
     }
 }
 
+/// Keeps the stats in step with what was bought and what the resets left.
+fn restat_all(
+    upgrades: Res<Upgrades>,
+    bought: Res<Bought>,
+    prestige: Res<Prestige>,
+    ascension: Res<Ascension>,
+    mut stats: ResMut<Stats>,
+) {
+    if upgrades.is_changed()
+        || bought.is_changed()
+        || prestige.is_changed()
+        || ascension.is_changed()
+    {
+        restat(&mut stats, &upgrades.0, &bought, &prestige, &ascension);
+    }
+}
+
 /// Credits the time away and tells the player what it made.
 fn welcome(
     mut away: MessageReader<OfflineProgress>,
-    generators: Res<Generators>,
-    owned: Res<Owned>,
-    prestige: Res<Prestige>,
+    shop: Shop,
+    mut owned: ResMut<Owned>,
     mut money: ResMut<Money>,
     mut values: ResMut<UiValues>,
     mut ui: Ui,
 ) {
     for away in away.read().filter(|away| away.seconds > 0.0) {
         let before = money.0;
-        // nothing buys on its own, so the rate holds for the whole time
+        let automated = automated(&shop.upgrades.0, &shop.bought);
+        let economy = Economy {
+            generators: &shop.generators.0,
+            automated: &automated,
+            stats: &shop.stats,
+        };
         let seconds = away.seconds * away.efficiency;
-        tick(&mut money, &generators, &owned, &prestige, seconds);
-        values.set("offline_gold", money.0 - before);
+        let built = economy.away(&mut money.0, &mut owned, seconds);
+        // what the autobuyers spent is not a loss to show
+        let gained = if money.0 > before { money.0 - before } else { Big::ZERO };
+        values.set("offline_gold", gained);
+        values.set("offline_built", built);
+        values.set("offline_any_built", built > 0);
         values.set("offline_time", duration(away.seconds));
         values.set("offline_capped", away.capped);
-        info!("away for {}, credited {}", duration(away.away), duration(away.seconds));
+        info!(
+            "away for {}, credited {}, {built} bought themselves",
+            duration(away.away),
+            duration(away.seconds)
+        );
         if !ui.is_shown(WELCOME) {
             ui.push(WELCOME);
         }
@@ -557,20 +646,70 @@ fn welcome(
 fn buy(
     mut actions: MessageReader<UiAction>,
     generators: Res<Generators>,
+    upgrades: Res<Upgrades>,
     mut owned: ResMut<Owned>,
+    mut bought: ResMut<Bought>,
     mut money: ResMut<Money>,
     mut audio: Audio,
 ) {
-    for action in actions.read().filter(|action| action.name == "buy") {
-        let Some(row) = generators.0.iter().find(|row| row.id == action.argument) else {
+    for action in actions.read() {
+        let cost = match action.name.as_str() {
+            "buy" => (generators.0.iter())
+                .find(|row| row.id == action.argument)
+                .map(|row| row.base_cost.at(owned.of(&row.id))),
+            "buy_upgrade" => (upgrades.0.iter())
+                .find(|row| row.id == action.argument && !bought.0.contains(&row.id))
+                .map(|row| row.cost),
+            _ => None,
+        };
+        let Some(cost) = cost.filter(|cost| money.0 >= *cost) else {
             continue;
         };
-        let cost = row.base_cost.at(owned.of(&row.id));
-        if money.0 >= cost {
-            money.0 -= cost;
-            *owned.0.entry(row.id.clone()).or_default() += 1;
-            audio.play_optional(PURCHASE);
+        money.0 -= cost;
+        if action.name == "buy" {
+            *owned.0.entry(action.argument.clone()).or_default() += 1;
+        } else {
+            bought.0.insert(action.argument.clone());
         }
+        audio.play_optional(PURCHASE);
+    }
+}
+
+/// What the player wrote into the field for a save, and what came of it.
+#[derive(Resource, Default)]
+struct SaveText {
+    written: String,
+    /// A key of the texts, empty while there is nothing to say.
+    note: String,
+}
+
+/// The save as a line of text: the game writes it into the field, or takes
+/// over what the player put there.
+fn save_text(
+    mut actions: MessageReader<UiAction>,
+    mut exported: MessageReader<SaveExported>,
+    mut text: ResMut<SaveText>,
+    mut saves: Saves,
+) {
+    for action in actions.read() {
+        match action.name.as_str() {
+            "save_typed" => text.written = action.argument.clone(),
+            "save_export" => saves.export_text(),
+            "save_import" => {
+                text.note = match saves.import_text(text.written.trim()) {
+                    Ok(()) => "#save.imported".into(),
+                    Err(error) => {
+                        warn!("the text is no save: {error}");
+                        "#save.refused".into()
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
+    for exported in exported.read() {
+        text.written = exported.text.clone();
+        text.note = "#save.exported".into();
     }
 }
 
@@ -633,51 +772,118 @@ fn language(
     }
 }
 
-fn produce(
-    generators: Res<Generators>,
-    owned: Res<Owned>,
-    prestige: Res<Prestige>,
-    mut money: ResMut<Money>,
-    time: Res<Time>,
+/// What a step of the economy reads besides the money and what is owned.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Shop<'w> {
+    generators: Res<'w, Generators>,
+    upgrades: Res<'w, Upgrades>,
+    bought: Res<'w, Bought>,
+    stats: Res<'w, Stats>,
+}
+
+fn produce(shop: Shop, mut owned: ResMut<Owned>, mut money: ResMut<Money>, time: Res<Time>) {
+    let automated = automated(&shop.upgrades.0, &shop.bought);
+    let economy = Economy {
+        generators: &shop.generators.0,
+        automated: &automated,
+        stats: &shop.stats,
+    };
+    // only what bought something counts as changed
+    let (mut now, mut have) = (money.0, owned.bypass_change_detection().clone());
+    if economy.step(&mut now, &mut have, time.delta_secs_f64()) > 0 {
+        *owned = have;
+    }
+    money.0 = now;
+}
+
+/// What the player has, for the hud.
+#[derive(bevy::ecs::system::SystemParam)]
+struct Books<'w> {
+    owned: Res<'w, Owned>,
+    money: Res<'w, Money>,
+    prestige: Res<'w, Prestige>,
+    ascension: Res<'w, Ascension>,
+}
+
+/// The page of the hud that is open, by its place among the tabs.
+#[derive(Resource, Default)]
+struct Page(u32);
+
+/// A tab was pressed. The game keeps the page, so it can open one as well.
+fn turn_page(
+    mut actions: MessageReader<UiAction>,
+    mut page: ResMut<Page>,
+    mut values: ResMut<UiValues>,
 ) {
-    tick(&mut money, &generators, &owned, &prestige, time.delta_secs_f64());
+    for action in actions.read().filter(|action| action.name == "tab") {
+        page.0 = action.value as u32;
+    }
+    if page.is_changed() {
+        values.set("tab", page.0);
+    }
 }
 
 /// Hands the hud what it shows.
 fn show_hud(
-    generators: Res<Generators>,
-    owned: Res<Owned>,
-    money: Res<Money>,
-    prestige: Res<Prestige>,
+    shop: Shop,
+    books: Books,
     volumes: Res<AudioSettings>,
     texts: Res<Texts>,
+    save: Res<SaveText>,
     mut values: ResMut<UiValues>,
 ) {
+    let Shop { generators, upgrades, bought, stats } = shop;
+    let Books { owned, money, prestige, ascension } = books;
     values.set("language_name", native_name(texts.language()));
     values.set("many_languages", texts.languages().len() > 1);
     values.set("volume_master", volumes.master);
     values.set("volume_music", volumes.music);
     values.set("volume_effects", volumes.effects);
+    values.set("save_text", save.written.as_str());
+    // the note is a key of the texts
+    values.set("save_note", &*texts.resolve(&save.note));
     values.set("money", money.0);
-    values.set("rate", rate(&generators, &owned, &prestige));
+    values.set("rate", rate(&generators.0, &owned, &stats));
     values.set("prestige", prestige.points);
-    values.set("prestige_bonus", prestige.factor() - 1.0);
+    values.set("prestige_bonus", PRESTIGE_BONUS * prestige.points as f64);
     values.set("prestige_gain", points_for(money.0));
     values.set("can_prestige", points_for(money.0) > 0);
+    values.set("stars", ascension.stars);
+    values.set("star_factor", STAR_FACTOR.powf(ascension.stars as f64));
+    values.set("star_gain", stars_for(prestige.points));
+    values.set("can_ascend", stars_for(prestige.points) > 0);
+    // the second layer shows up once it is in reach
+    values.set("knows_stars", ascension.stars > 0 || prestige.points > 0);
+    let buys_itself = automated(&upgrades.0, &bought);
     let rows = generators.0.iter().filter(|row| {
         // what was bought stays, the rest shows up once it is in reach
         owned.of(&row.id) > 0 || money.0 >= row.unlock_at
     });
     let items = rows.map(|row| {
-        let cost = row.base_cost.at(owned.of(&row.id));
+        let have = owned.of(&row.id);
+        let cost = row.base_cost.at(have);
         UiItem::new(row.id.as_str())
-            .with("name", row.name.as_str())
-            .with("count", owned.of(&row.id))
-            .with("production", row.production)
+            .with("name", &*texts.resolve(&row.name))
+            .with("count", have)
+            .with("production", made_by(row, 1, &stats))
             .with("affordable", money.0 >= cost)
+            .with("automated", buys_itself.contains(&row.id.as_str()))
             .with("cost", cost)
     });
     values.set_list("generators", items.collect());
+    let rows = (upgrades.0.iter())
+        .filter(|row| !bought.0.contains(&row.id) && money.0 >= row.unlock_at);
+    let items = rows.map(|row| {
+        UiItem::new(row.id.as_str())
+            // the table names keys of the texts
+            .with("name", &*texts.resolve(&row.name))
+            .with("note", &*texts.resolve(&row.note))
+            .with("affordable", money.0 >= row.cost)
+            .with("cost", row.cost)
+    });
+    values.set_list("upgrades", items.collect());
+    values.set("upgrades_bought", bought.0.len() as u64);
+    values.set("upgrades_all", upgrades.0.len() as u64);
 }
 
 /// The player walked into a trigger zone of the map.
@@ -840,31 +1046,6 @@ fn place_player(
     }
 }
 
-/// What the player owns.
-#[derive(Resource, Default, Serialize, Deserialize)]
-struct Money(Big);
-
-impl SaveSection for Money {
-    const KEY: &'static str = "money";
-}
-
-/// What stays when a prestige takes the money and the generators.
-#[derive(Resource, Default, Serialize, Deserialize)]
-struct Prestige {
-    points: u64,
-}
-
-impl Prestige {
-    /// What all production is multiplied with.
-    fn factor(&self) -> f64 {
-        1.0 + PRESTIGE_BONUS * self.points as f64
-    }
-}
-
-impl SaveSection for Prestige {
-    const KEY: &'static str = "prestige";
-}
-
 /// A cart that follows a path drops coins at every point it passes.
 fn deliver(
     passed: On<PathPointPassed>,
@@ -920,20 +1101,144 @@ fn unring(_left: On<HoverEnded>, rings: Query<Entity, With<Ring>>, mut commands:
     }
 }
 
-/// A click on a generator pays its rate once.
+/// A click on a generator pays its rate once, with what the upgrades add.
 fn earn(
     click: On<Clicked>,
     generators: Query<(&Generator, &Name, &GlobalTransform)>,
+    stats: Res<Stats>,
     mut money: ResMut<Money>,
     mut effects: Effects,
 ) {
     let Ok((generator, name, place)) = generators.get(click.entity) else {
         return;
     };
-    money.0 += generator.rate;
+    let paid = stats.value(CLICK, Big::from(generator.rate));
+    money.0 += paid;
     effects.spawn(CLICK_BURST, click.position.unwrap_or(place.translation()));
     effects.spawn(COIN_POP, place.translation());
-    info!("{name} paid {}, now {}", generator.rate, money.0.short());
+    info!("{name} paid {}, now {}", paid.short(), money.0.short());
+}
+
+/// What the game put on a marker for the generators bought.
+#[derive(Component)]
+struct Building {
+    /// The marker it stands on.
+    site: Entity,
+    count: u64,
+    /// How far the ground is above the marker.
+    ground: f32,
+}
+
+/// On a building that has not found the ground under its marker yet.
+#[derive(Component)]
+struct Unsettled;
+
+/// How tall a building of this many generators is.
+fn height(count: u64) -> f32 {
+    1.0 + (count as f32).log2().max(0.0) * 0.6
+}
+
+/// A marker of the kind `building` that is named after a generator gets a
+/// building once one is owned, and the building grows with their number. A
+/// click on it pays what one of them makes in a second.
+fn build(
+    generators: Res<Generators>,
+    owned: Res<Owned>,
+    sites: Query<(Entity, &Marker, &Name)>,
+    mut buildings: Query<(Entity, &mut Building, &mut Transform)>,
+    (mut meshes, mut materials): (ResMut<Assets<Mesh>>, ResMut<Assets<StandardMaterial>>),
+    mut commands: Commands,
+    mut seen: Local<usize>,
+) {
+    let count = sites.iter().len();
+    if !owned.is_changed() && !generators.is_changed() && *seen == count {
+        return;
+    }
+    *seen = count;
+    for (site, marker, name) in &sites {
+        let row = (generators.0.iter().enumerate())
+            .find(|(_, row)| marker.kind == BUILDING && row.id == name.as_str());
+        let Some((index, row)) = row else {
+            continue;
+        };
+        let have = owned.of(&row.id);
+        let built = buildings.iter_mut().find(|(_, building, _)| building.site == site);
+        match built {
+            Some((entity, _, _)) if have == 0 => commands.entity(entity).despawn(),
+            Some((_, mut building, mut transform)) if building.count != have => {
+                building.count = have;
+                transform.scale.y = height(have);
+                transform.translation.y = building.ground + height(have) / 2.0;
+            }
+            None if have > 0 => {
+                // every generator has its own colour, around the wheel
+                let hue = index as f32 * 360.0 / generators.0.len().max(1) as f32;
+                commands.spawn((
+                    Building { site, count: have, ground: 0.0 },
+                    Unsettled,
+                    Generator {
+                        rate: row.production.to_f64(),
+                        row: row.id.clone(),
+                        target: None,
+                    },
+                    Interactable::default(),
+                    Name::new(row.name.clone()),
+                    Mesh3d(meshes.add(Cuboid::new(1.6, 1.0, 1.6))),
+                    MeshMaterial3d(materials.add(Color::hsl(hue, 0.55, 0.55))),
+                    Transform::from_xyz(0.0, height(have) / 2.0, 0.0)
+                        .with_scale(Vec3::new(1.0, height(have), 1.0)),
+                    ChildOf(site),
+                ));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Stands a new building on the ground below or above its marker, so a
+/// marker does not have to be placed to the centimetre. It waits for the
+/// ground to have its collider.
+fn settle(
+    spatial: SpatialQuery,
+    sites: Query<&GlobalTransform>,
+    mut buildings: Query<(Entity, &mut Building, &mut Transform), With<Unsettled>>,
+    mut commands: Commands,
+) {
+    /// How far above and below the marker the ground is looked for.
+    const REACH: f32 = 50.0;
+    for (entity, mut building, mut transform) in &mut buildings {
+        let Ok(site) = sites.get(building.site) else {
+            continue;
+        };
+        let from = site.translation() + Vec3::Y * REACH;
+        let filter = SpatialQueryFilter::default();
+        let Some(hit) = spatial.cast_ray(from, Dir3::NEG_Y, REACH * 2.0, true, &filter) else {
+            continue;
+        };
+        building.ground = REACH - hit.distance;
+        transform.translation.y = building.ground + height(building.count) / 2.0;
+        commands.entity(entity).remove::<Unsettled>();
+    }
+}
+
+/// A generator of the map that stands for a row is there once one is owned.
+fn reveal(
+    owned: Res<Owned>,
+    mut placed: Query<(&Generator, &mut Visibility), Without<Building>>,
+) {
+    for (generator, mut visibility) in &mut placed {
+        if generator.row.is_empty() {
+            continue;
+        }
+        let wanted = if owned.of(&generator.row) > 0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        if *visibility != wanted {
+            *visibility = wanted;
+        }
+    }
 }
 
 fn grab_cursor(

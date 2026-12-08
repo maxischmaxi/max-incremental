@@ -74,6 +74,14 @@
                 widget: Text(text: "#welcome.coins"),
             ),
             (
+                id: 10,
+                parent: Some(2),
+                name: "built",
+                look: (text: Some((size: 16.0, color: (0.5, 0.9, 0.6, 1.0)))),
+                widget: Text(text: "#welcome.built"),
+                visible_if: "offline_any_built",
+            ),
+            (
                 id: 7,
                 parent: Some(2),
                 name: "done",
