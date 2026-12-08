@@ -4,9 +4,40 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-bevy = "0.20"
+# sound comes from the runtime, not from bevy
+bevy = { version = "0.20", default-features = false, features = ["2d", "3d", "ui"] }
 avian3d = "0.8"
-mge_runtime = { path = "/stuff/programming/max-game-editor/crates/mge_runtime", features = ["avian3d"] }
+mge_save = { path = "/stuff/programming/max-game-editor/crates/mge_save" }
+serde = { version = "1", features = ["derive"] }
+mge_runtime = { path = "/stuff/programming/max-game-editor/crates/mge_runtime", features = ["audio", "avian3d", "gamepad", "picking", "ui", "window"] }
+mge_steam = { path = "/stuff/programming/max-game-editor/crates/mge_steam", optional = true }
+
+[features]
+default = ["dev"]
+# achievements and the overlay; the builds for Steam turn it on
+steam = ["dep:mge_steam"]
+# reloads maps, prefabs and materials when the editor saves; release builds use --no-default-features
+dev = ["bevy/file_watcher"]
+# frame time measurements, `max-incremental <project> --bench <file>`
+bench = ["mge_runtime/bench"]
+# spans of every system for a profiler
+trace_tracy = ["mge_runtime/trace_tracy"]
+trace_chrome = ["mge_runtime/trace_chrome"]
+
+# what the editor builds to give away; panics unwind so the crash log gets written
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+# what a page loads: small before fast
+[profile.wasm-release]
+inherits = "release"
+opt-level = "s"
+strip = true
+
+[build-dependencies]
+winresource = "0.1"
 
 # fast iteration: optimize dependencies, keep own code quick to compile
 [profile.dev]
