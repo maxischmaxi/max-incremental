@@ -17,8 +17,8 @@ pub const PRESTIGE_BONUS: f64 = 0.1;
 pub const STAR_AT: f64 = 25.0;
 /// What each star multiplies all production with.
 pub const STAR_FACTOR: f64 = 2.0;
-/// The share of the money an autobuyer spends at once: the rest stays for
-/// what the player wants to buy.
+/// The share of what is earned the autobuyers may spend: the rest stays for
+/// what the player wants to buy, also a pile saved up is never touched.
 pub const AUTOBUY_SHARE: f64 = 0.1;
 /// Steps the time away is run in at most.
 pub const AWAY_STEPS: u32 = 1000;
@@ -95,6 +95,11 @@ impl SaveSection for Bought {
 /// What the player owns.
 #[derive(Resource, Default, Serialize, Deserialize)]
 pub struct Money(pub Big);
+
+/// What the autobuyers may still spend. Not saved: after a load they start
+/// from nothing and wait for what comes in.
+#[derive(Resource, Debug, Clone, Copy, Default)]
+pub struct Budget(pub Big);
 
 impl SaveSection for Money {
     const KEY: &'static str = "money";
@@ -173,10 +178,11 @@ pub fn automated<'a>(upgrades: &'a [UpgradeRow], bought: &Bought) -> Vec<&'a str
         .collect()
 }
 
-/// Lets the automated generators buy what a share of the money pays for.
-/// Answers with how many were bought.
+/// Lets the automated generators buy what their `budget` pays for, it is
+/// spent and never more than the money. Answers with how many were bought.
 pub fn autobuy(
     money: &mut Big,
+    budget: &mut Big,
     owned: &mut Owned,
     generators: &[GeneratorRow],
     automated: &[&str],
@@ -187,12 +193,14 @@ pub fn autobuy(
         if have == 0 && *money < row.unlock_at {
             continue;
         }
-        let (count, cost) = row.base_cost.affordable(have, *money * AUTOBUY_SHARE);
+        let can = if *budget < *money { *budget } else { *money };
+        let (count, cost) = row.base_cost.affordable(have, can);
         // what costs nothing is not worth counting
         if count == 0 || cost.is_zero() {
             continue;
         }
         *money -= cost;
+        *budget -= cost;
         *owned.0.entry(row.id.clone()).or_default() += count;
         bought += count;
     }
@@ -209,22 +217,28 @@ pub struct Economy<'a> {
 impl Economy<'_> {
     /// Advances by `dt` seconds. Answers with how many generators bought
     /// themselves.
-    pub fn step(&self, money: &mut Big, owned: &mut Owned, dt: f64) -> u64 {
-        *money += rate(self.generators, owned, self.stats) * dt;
+    /// `budget` is what the autobuyers may still spend, a share of every
+    /// earning goes into it.
+    pub fn step(&self, money: &mut Big, budget: &mut Big, owned: &mut Owned, dt: f64) -> u64 {
+        let earned = rate(self.generators, owned, self.stats) * dt;
+        *money += earned;
         if self.automated.is_empty() {
             return 0;
         }
-        autobuy(money, owned, self.generators, self.automated)
+        *budget += earned * AUTOBUY_SHARE;
+        autobuy(money, budget, owned, self.generators, self.automated)
     }
 
     /// The time the player was away. Without autobuyers the rate holds for
     /// all of it, with them it is run step by step.
-    pub fn away(&self, money: &mut Big, owned: &mut Owned, seconds: f64) -> u64 {
+    pub fn away(&self, money: &mut Big, budget: &mut Big, owned: &mut Owned, seconds: f64) -> u64 {
         if self.automated.is_empty() {
-            return self.step(money, owned, seconds);
+            return self.step(money, budget, owned, seconds);
         }
         let mut bought = 0;
-        mge_save::simulate(seconds, AWAY_STEPS, |dt| bought += self.step(money, owned, dt));
+        mge_save::simulate(seconds, AWAY_STEPS, |dt| {
+            bought += self.step(money, budget, owned, dt)
+        });
         bought
     }
 }
@@ -305,24 +319,49 @@ mod tests {
     }
 
     #[test]
-    fn an_autobuyer_spends_a_share_of_the_money() {
+    fn an_autobuyer_spends_its_budget_and_no_more() {
         let generators = [generator("cursor", 10.0, 1.0), generator("farm", 100.0, 10.0)];
         let mut owned = Owned::default();
         let mut money = Big::from(1000.0);
-        let bought = autobuy(&mut money, &mut owned, &generators, &["cursor"]);
-        // a tenth of the money pays for 6 cursors: 10 * (1.15^6 - 1) / 0.15
+        let mut budget = Big::from(100.0);
+        let bought = autobuy(&mut money, &mut budget, &mut owned, &generators, &["cursor"]);
+        // 100 pays for 6 cursors: 10 * (1.15^6 - 1) / 0.15
         assert_eq!(bought, 6);
         assert_eq!(owned.of("cursor"), 6);
         assert_eq!(owned.of("farm"), 0);
         assert!(money >= Big::from(900.0) && money < Big::from(1000.0));
-
-        // it stops when the next one is too much for the share
+        assert!(budget < Big::from(100.0) && budget >= Big::ZERO);
+        // however often it runs, the rest of the money is not touched
         for _ in 0..100 {
-            autobuy(&mut money, &mut owned, &generators, &["cursor"]);
+            autobuy(&mut money, &mut budget, &mut owned, &generators, &["cursor"]);
         }
-        let next = generators[0].base_cost.at(owned.of("cursor"));
-        assert!(next > money * AUTOBUY_SHARE);
-        assert!(money > Big::from(500.0));
+        assert_eq!(owned.of("cursor"), 6);
+        assert!(money >= Big::from(900.0));
+    }
+
+    #[test]
+    fn a_pile_saved_up_is_left_to_the_player() {
+        // what the testbed saw: an autobuyer bought late took 40% of the money
+        let generators = [generator("cursor", 10.0, 1.0)];
+        let stats = Stats::default();
+        let mut owned = Owned::default();
+        owned.0.insert("cursor".into(), 10);
+        let economy = Economy {
+            generators: &generators,
+            automated: &["cursor"],
+            stats: &stats,
+        };
+        let (mut money, mut budget) = (Big::from(1e6), Big::ZERO);
+        let mut earned = Big::ZERO;
+        for _ in 0..600 {
+            let rate = rate(&generators, &owned, &stats);
+            earned += rate * 0.1;
+            economy.step(&mut money, &mut budget, &mut owned, 0.1);
+        }
+        // never more than a tenth of what came in went to the autobuyer
+        let spent = Big::from(1e6) + earned - money;
+        assert!(spent <= earned * AUTOBUY_SHARE, "{spent:?} of {earned:?}");
+        assert!(owned.of("cursor") > 10);
     }
 
     #[test]
@@ -331,7 +370,8 @@ mod tests {
         far.unlock_at = Big::from(1e6);
         let mut owned = Owned::default();
         let mut money = Big::from(1000.0);
-        assert_eq!(autobuy(&mut money, &mut owned, &[far], &["bank"]), 0);
+        let mut budget = Big::from(1000.0);
+        assert_eq!(autobuy(&mut money, &mut budget, &mut owned, &[far], &["bank"]), 0);
         assert_eq!(money, Big::from(1000.0));
     }
 
@@ -349,7 +389,8 @@ mod tests {
             stats: &stats,
         };
         let mut money = Big::ZERO;
-        assert_eq!(plain.away(&mut money, &mut owned.clone(), 3600.0), 0);
+        let mut budget = Big::ZERO;
+        assert_eq!(plain.away(&mut money, &mut budget, &mut owned.clone(), 3600.0), 0);
         assert!(close(money, 3600.0));
 
         let buying = Economy {
@@ -358,7 +399,7 @@ mod tests {
             stats: &stats,
         };
         let mut money = Big::ZERO;
-        let bought = buying.away(&mut money, &mut owned, 3600.0);
+        let bought = buying.away(&mut money, &mut budget, &mut owned, 3600.0);
         assert!(bought > 0);
         assert_eq!(owned.of("cursor"), 1 + bought);
         // and what was bought made money for the rest of the time

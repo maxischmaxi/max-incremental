@@ -232,6 +232,7 @@ fn main() {
     .register_table_row::<GeneratorRow>()
     .register_table_row::<UpgradeRow>()
     .init_resource::<Generators>()
+    .init_resource::<economy::Budget>()
     .init_resource::<Upgrades>()
     .init_resource::<SaveText>()
     .init_resource::<Page>()
@@ -645,6 +646,7 @@ fn welcome(
     shop: Shop,
     mut owned: ResMut<Owned>,
     mut money: ResMut<Money>,
+    mut budget: ResMut<economy::Budget>,
     mut values: ResMut<UiValues>,
     mut ui: Ui,
 ) {
@@ -657,7 +659,7 @@ fn welcome(
             stats: &shop.stats,
         };
         let seconds = away.seconds * away.efficiency;
-        let built = economy.away(&mut money.0, &mut owned, seconds);
+        let built = economy.away(&mut money.0, &mut budget.0, &mut owned, seconds);
         // what the autobuyers spent is not a loss to show
         let gained = if money.0 > before { money.0 - before } else { Big::ZERO };
         values.set("offline_gold", gained);
@@ -815,7 +817,13 @@ struct Shop<'w> {
     stats: Res<'w, Stats>,
 }
 
-fn produce(shop: Shop, mut owned: ResMut<Owned>, mut money: ResMut<Money>, time: Res<Time>) {
+fn produce(
+    shop: Shop,
+    mut owned: ResMut<Owned>,
+    mut money: ResMut<Money>,
+    mut budget: ResMut<economy::Budget>,
+    time: Res<Time>,
+) {
     let automated = automated(&shop.upgrades.0, &shop.bought);
     let economy = Economy {
         generators: &shop.generators.0,
@@ -824,7 +832,7 @@ fn produce(shop: Shop, mut owned: ResMut<Owned>, mut money: ResMut<Money>, time:
     };
     // only what bought something counts as changed
     let (mut now, mut have) = (money.0, owned.bypass_change_detection().clone());
-    if economy.step(&mut now, &mut have, time.delta_secs_f64()) > 0 {
+    if economy.step(&mut now, &mut budget.0, &mut have, time.delta_secs_f64()) > 0 {
         *owned = have;
     }
     money.0 = now;
