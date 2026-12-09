@@ -208,6 +208,7 @@ fn main() {
     // finds the project before the asset plugin starts, a build only has its own data
     app.add_plugins(LaunchPlugin {
         fallback: cfg!(feature = "dev").then(project_folder),
+        ..default()
     });
     app.add_plugins((
         DefaultPlugins
